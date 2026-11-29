@@ -458,3 +458,163 @@ func QuatBetweenVectors(start, dest Vec3) Quat {
 		axis.Mul(1.0 / s),
 	}
 }
+
+// QuatWeightedAverage blends several rotations into a single unit
+// quaternion using the given non-negative weights, e.g. to combine
+// multiple animation tracks that all rotate the same bone.
+//
+// Unlike naively averaging the quaternion components, this function
+// treats q and -q as the same rotation, so two tracks supplying the
+// same pose with opposite signs reinforce each other instead of
+// cancelling out. The result does not depend on the order of the
+// inputs (up to floating-point rounding) and is always normalized.
+//
+// The blend is the eigenvector of the largest eigenvalue of the
+// matrix sum_i w_i q_i q_i^T (Markley et al., "Averaging Quaternions",
+// 2007), which minimizes the weighted sum of squared chordal distances
+// to the input rotations on the 4D unit sphere.
+//
+// The exact contract:
+//
+//   - qs and weights must have the same length, otherwise the function
+//     panics.
+//   - Inputs need not be unit quaternions; each is normalized before
+//     use, so its magnitude does not act as extra weight. Zero-length
+//     quaternions are ignored.
+//   - Negative weights are treated as zero. Entries with zero weight
+//     are ignored.
+//   - If qs is empty, or every entry is ignored, QuatIdent() is
+//     returned.
+//   - If the inputs conflict such that there is no unique best answer
+//     (e.g. the identity rotation and a 180 degree rotation, both with
+//     equal weight), any of the optimal rotations is a valid answer.
+//     One of them is returned deterministically, but which one is
+//     unspecified and may change between releases.
+//   - NaN or Inf in qs or weights propagates to the result; the
+//     function never panics on such values.
+//   - The sign of the result is canonicalized: its first non-zero
+//     component (W, then X, Y, Z) is positive.
+func QuatWeightedAverage(qs []Quat, weights []float64) Quat {
+	if len(qs) != len(weights) {
+		panic("mgl32: QuatWeightedAverage: len(qs) != len(weights)")
+	}
+
+	// Accumulate the symmetric matrix M = sum_i w_i q_i q_i^T.
+	// Only the upper triangle is filled.
+	var m [4][4]float64
+	n := 0
+	for i, q := range qs {
+		w := weights[i]
+		if w < 0 {
+			w = 0
+		}
+		if w == 0 {
+			continue
+		}
+		l := q.Len()
+		if l == 0 {
+			continue
+		}
+		q = q.Scale(1 / l)
+		c := [4]float64{q.W, q.V[0], q.V[1], q.V[2]}
+		for r := 0; r < 4; r++ {
+			for s := r; s < 4; s++ {
+				m[r][s] += w * c[r] * c[s]
+			}
+		}
+		n++
+	}
+	if n == 0 {
+		return QuatIdent()
+	}
+
+	// Mirror the upper triangle into the lower one.
+	for r := 1; r < 4; r++ {
+		for s := 0; s < r; s++ {
+			m[r][s] = m[s][r]
+		}
+	}
+
+	v := quatLargestEigenvector(&m)
+
+	// Canonicalize the sign: make the first non-zero component positive.
+	for i := 0; i < 4; i++ {
+		if v[i] != 0 {
+			if v[i] < 0 {
+				for j := range v {
+					v[j] = -v[j]
+				}
+			}
+			break
+		}
+	}
+
+	return Quat{v[0], Vec3{v[1], v[2], v[3]}}.Normalize()
+}
+
+// quatLargestEigenvector returns an eigenvector associated with the
+// largest eigenvalue of the symmetric 4x4 matrix m, computed with
+// cyclic Jacobi sweeps. It is a helper for QuatWeightedAverage.
+func quatLargestEigenvector(m *[4][4]float64) [4]float64 {
+	a := *m
+
+	// v accumulates the eigenvectors, starting as the identity.
+	var v [4][4]float64
+	for i := range v {
+		v[i][i] = 1
+	}
+
+	for sweep := 0; sweep < 32; sweep++ {
+		off := float64(0)
+		for p := 0; p < 4; p++ {
+			for q := p + 1; q < 4; q++ {
+				off += a[p][q] * a[p][q]
+			}
+		}
+		if off == 0 {
+			break
+		}
+
+		for p := 0; p < 3; p++ {
+			for q := p + 1; q < 4; q++ {
+				if a[p][q] == 0 {
+					continue
+				}
+
+				// Jacobi rotation that zeroes a[p][q].
+				theta := (a[q][q] - a[p][p]) / (2 * a[p][q])
+				t := 1 / (Abs(theta) + float64(math.Sqrt(float64(theta*theta+1))))
+				if theta < 0 {
+					t = -t
+				}
+				c := 1 / float64(math.Sqrt(float64(t*t+1)))
+				s := t * c
+
+				for k := 0; k < 4; k++ {
+					akp, akq := a[k][p], a[k][q]
+					a[k][p] = c*akp - s*akq
+					a[k][q] = s*akp + c*akq
+				}
+				for k := 0; k < 4; k++ {
+					apk, aqk := a[p][k], a[q][k]
+					a[p][k] = c*apk - s*aqk
+					a[q][k] = s*apk + c*aqk
+				}
+				for k := 0; k < 4; k++ {
+					vkp, vkq := v[k][p], v[k][q]
+					v[k][p] = c*vkp - s*vkq
+					v[k][q] = s*vkp + c*vkq
+				}
+			}
+		}
+	}
+
+	best := 0
+	for i := 1; i < 4; i++ {
+		if a[i][i] > a[best][best] {
+			best = i
+		}
+	}
+
+	return [4]float64{v[0][best], v[1][best], v[2][best], v[3][best]}
+}

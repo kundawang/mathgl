@@ -729,3 +729,158 @@ func TestQuatDot(t *testing.T) {
 		}
 	}
 }
+
+func TestQuatWeightedAverage(t *testing.T) {
+	t.Parallel()
+
+	// A pose and its negation are the same rotation: with equal weights
+	// the blend must still be that pose (and unit length), not zero.
+	t.Run("SignEquivalence", func(t *testing.T) {
+		q := QuatRotate(DegToRad(37), Vec3{1, 2, 3}.Normalize())
+		avg := QuatWeightedAverage([]Quat{q, q.Scale(-1)}, []float64{1, 1})
+		if !FloatEqualThreshold(avg.Len(), 1, 1e-5) {
+			t.Errorf("blend of q and -q is not a unit quaternion: %v (len %v)", avg, avg.Len())
+		}
+		if !avg.OrientationEqualThreshold(q, 1e-5) {
+			t.Errorf("blend of q and -q = %v, expected orientation %v", avg, q)
+		}
+	})
+
+	// Identity pose and its negation with equal weights.
+	t.Run("IdentityAndNegation", func(t *testing.T) {
+		avg := QuatWeightedAverage([]Quat{QuatIdent(), QuatIdent().Scale(-1)}, []float64{1, 1})
+		if !FloatEqualThreshold(avg.Len(), 1, 1e-5) {
+			t.Errorf("blend of identity and -identity is not a unit quaternion: %v (len %v)", avg, avg.Len())
+		}
+		if !avg.OrientationEqualThreshold(QuatIdent(), 1e-5) {
+			t.Errorf("blend of identity and -identity = %v, expected identity", avg)
+		}
+	})
+
+	// Equal weights on 0 and 90 degrees about the same axis give 45 degrees.
+	t.Run("HalfwayRotation", func(t *testing.T) {
+		axis := Vec3{0, 0, 1}
+		q0 := QuatRotate(0, axis)
+		q90 := QuatRotate(DegToRad(90), axis)
+		q45 := QuatRotate(DegToRad(45), axis)
+
+		avg := QuatWeightedAverage([]Quat{q0, q90}, []float64{1, 1})
+		if !avg.OrientationEqualThreshold(q45, 1e-5) {
+			t.Errorf("blend of 0 and 90 degrees = %v, expected %v (45 degrees)", avg, q45)
+		}
+		if !FloatEqualThreshold(avg.Len(), 1, 1e-5) {
+			t.Errorf("blend of 0 and 90 degrees is not a unit quaternion: %v (len %v)", avg, avg.Len())
+		}
+
+		// A larger weight pulls the blend towards that rotation: with
+		// weights 1:3 the result must lie strictly between 45 and 90
+		// degrees and remain a unit quaternion.
+		avg = QuatWeightedAverage([]Quat{q0, q90}, []float64{1, 3})
+		if !FloatEqualThreshold(avg.Len(), 1, 1e-5) {
+			t.Errorf("1:3 blend is not a unit quaternion: %v (len %v)", avg, avg.Len())
+		}
+		rotated := avg.Rotate(Vec3{1, 0, 0})
+		angle := RadToDeg(float64(math.Atan2(float64(rotated[1]), float64(rotated[0]))))
+		if angle <= 45 || angle >= 90 {
+			t.Errorf("1:3 blend of 0 and 90 degrees rotates (1,0,0) by %v degrees, expected strictly between 45 and 90", angle)
+		}
+	})
+
+	// The order of the inputs must not change the result.
+	t.Run("OrderIndependence", func(t *testing.T) {
+		qs := []Quat{
+			QuatRotate(DegToRad(10), Vec3{1, 0, 0}),
+			QuatRotate(DegToRad(-25), Vec3{0, 1, 0}),
+			QuatRotate(DegToRad(80), Vec3{0, 0, 1}),
+			QuatRotate(DegToRad(45), Vec3{1, 1, 1}.Normalize()),
+		}
+		ws := []float64{1, 0.5, 2, 0.25}
+
+		first := QuatWeightedAverage(qs, ws)
+		// Reverse both slices.
+		rqs := []Quat{qs[3], qs[2], qs[1], qs[0]}
+		rws := []float64{ws[3], ws[2], ws[1], ws[0]}
+		second := QuatWeightedAverage(rqs, rws)
+
+		if !first.ApproxEqualThreshold(second, 1e-5) {
+			t.Errorf("blend depends on input order: %v vs %v", first, second)
+		}
+	})
+
+	// Non-unit inputs are normalized, so magnitude is not extra weight.
+	t.Run("UnnormalizedInputs", func(t *testing.T) {
+		axis := Vec3{0, 1, 0}
+		q0 := QuatRotate(0, axis)
+		q90 := QuatRotate(DegToRad(90), axis)
+		q45 := QuatRotate(DegToRad(45), axis)
+
+		avg := QuatWeightedAverage([]Quat{q0.Scale(3), q90.Scale(0.1)}, []float64{1, 1})
+		if !avg.OrientationEqualThreshold(q45, 1e-4) {
+			t.Errorf("blend of scaled inputs = %v, expected %v (45 degrees)", avg, q45)
+		}
+	})
+
+	// Zero-weight entries are ignored; all-zero weights give the identity.
+	t.Run("ZeroWeights", func(t *testing.T) {
+		q := QuatRotate(DegToRad(30), Vec3{1, 0, 0})
+		other := QuatRotate(DegToRad(90), Vec3{0, 1, 0})
+
+		avg := QuatWeightedAverage([]Quat{q, other}, []float64{1, 0})
+		if !avg.OrientationEqualThreshold(q, 1e-5) {
+			t.Errorf("zero-weight entry changed the blend: %v, expected %v", avg, q)
+		}
+
+		avg = QuatWeightedAverage([]Quat{q, other}, []float64{0, 0})
+		if !avg.ApproxEqual(QuatIdent()) {
+			t.Errorf("all-zero weights = %v, expected identity", avg)
+		}
+	})
+
+	// An empty set blends to the identity.
+	t.Run("Empty", func(t *testing.T) {
+		if avg := QuatWeightedAverage(nil, nil); !avg.ApproxEqual(QuatIdent()) {
+			t.Errorf("empty blend = %v, expected identity", avg)
+		}
+	})
+
+	// Negative weights are treated as zero.
+	t.Run("NegativeWeights", func(t *testing.T) {
+		q := QuatRotate(DegToRad(30), Vec3{1, 0, 0})
+		other := QuatRotate(DegToRad(90), Vec3{0, 1, 0})
+
+		avg := QuatWeightedAverage([]Quat{q, other}, []float64{1, -2})
+		if !avg.OrientationEqualThreshold(q, 1e-5) {
+			t.Errorf("negative-weight entry changed the blend: %v, expected %v", avg, q)
+		}
+	})
+
+	// Zero-length quaternions are ignored.
+	t.Run("ZeroLengthQuaternion", func(t *testing.T) {
+		q := QuatRotate(DegToRad(30), Vec3{1, 0, 0})
+		avg := QuatWeightedAverage([]Quat{q, Quat{0, Vec3{0, 0, 0}}}, []float64{1, 1})
+		if !avg.OrientationEqualThreshold(q, 1e-5) {
+			t.Errorf("zero-length quaternion changed the blend: %v, expected %v", avg, q)
+		}
+	})
+
+	// Mismatched slice lengths panic.
+	t.Run("LengthMismatchPanics", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Errorf("expected panic on len(qs) != len(weights)")
+			}
+		}()
+		QuatWeightedAverage([]Quat{QuatIdent()}, nil)
+	})
+
+	// Directly conflicting rotations (identity vs 180 degrees, equal
+	// weights) have no unique answer, but the result must still be a
+	// unit quaternion.
+	t.Run("ConflictingRotations", func(t *testing.T) {
+		q180 := QuatRotate(DegToRad(180), Vec3{1, 0, 0})
+		avg := QuatWeightedAverage([]Quat{QuatIdent(), q180}, []float64{1, 1})
+		if !FloatEqualThreshold(avg.Len(), 1, 1e-5) {
+			t.Errorf("blend of conflicting rotations is not a unit quaternion: %v (len %v)", avg, avg.Len())
+		}
+	})
+}
