@@ -9,6 +9,7 @@ package mgl64
 import (
 	"fmt"
 	"math"
+	"sort"
 )
 
 // Generates a circle centered at (0,0) with a given radius.
@@ -248,6 +249,132 @@ func BezierSplineInterpolate3D(t float64, ranges [][2]float64, cPoints [][]Vec3)
 	}
 
 	panic("t is out of the range of all bezier curves in this spline")
+}
+
+// BezierSplineLengthMap3D is a reusable arc-length parameterization of a
+// spline of several bezier curves (the same curves you would pass to
+// BezierSplineInterpolate3D as cPoints).
+//
+// BezierSplineInterpolate3D maps a parameter t to a position with a speed
+// that varies with the geometry of the curves: it moves fast where control
+// points are sparse and slow where they cluster, and gives every curve an
+// equal share of the parameter regardless of how long it actually is. This
+// map instead translates a fraction of the spline's total arc length -- 0.0
+// is the start of the first curve, 1.0 is the end of the last curve, and 0.5
+// is the point halfway along the path -- to a position. Because the position
+// is a function of distance travelled, movement along the spline has uniform
+// speed, including across curve boundaries and curves of different lengths.
+//
+// The mapping is computed once by sampling every curve and measuring the
+// length of the resulting polyline, and can then be reused for any number of
+// queries. More samples per curve give a more accurate mapping at the cost
+// of memory and setup time. If the spline is disjoint, the jumps between
+// curves are not considered part of the path and do not count towards its
+// length.
+type BezierSplineLengthMap3D struct {
+	cPoints   [][]Vec3
+	cumLength []float64 // cumulative arc length at each sample, in ascending order
+	curve     []int     // index of the curve each sample belongs to
+	u         []float64 // local parameter of each sample within its curve
+	total     float64
+}
+
+// NewBezierSplineLengthMap3D builds an arc-length map for a spline of bezier
+// curves, sampling each curve samplesPerCurve times to measure its length.
+//
+// It panics if there are no curves, if any curve has no control points, if
+// samplesPerCurve is less than 2, or if the spline has zero total length
+// (e.g. all control points of all curves coincide).
+func NewBezierSplineLengthMap3D(samplesPerCurve int, cPoints [][]Vec3) BezierSplineLengthMap3D {
+	if len(cPoints) == 0 {
+		panic("Cannot build a length map of a spline with no bezier curves")
+	}
+	if samplesPerCurve < 2 {
+		panic("Need at least 2 samples per curve to measure arc length")
+	}
+	for i := range cPoints {
+		if len(cPoints[i]) == 0 {
+			panic("Every bezier curve in the spline needs at least one control point")
+		}
+	}
+
+	m := BezierSplineLengthMap3D{
+		cPoints:   cPoints,
+		cumLength: make([]float64, 0, len(cPoints)*samplesPerCurve),
+		curve:     make([]int, 0, len(cPoints)*samplesPerCurve),
+		u:         make([]float64, 0, len(cPoints)*samplesPerCurve),
+	}
+
+	var prev Vec3
+	for i, cps := range cPoints {
+		for j := 0; j < samplesPerCurve; j++ {
+			u := float64(j) / float64(samplesPerCurve-1)
+			p := BezierCurve3D(u, cps)
+			if j > 0 {
+				// Only measure within each curve; the jump between
+				// disjoint curves is not part of the path.
+				m.total += p.Sub(prev).Len()
+			}
+			m.cumLength = append(m.cumLength, m.total)
+			m.curve = append(m.curve, i)
+			m.u = append(m.u, u)
+			prev = p
+		}
+	}
+
+	if m.total <= 0.0 {
+		panic("Cannot build a length map of a spline with zero total length")
+	}
+
+	return m
+}
+
+// TotalLength returns the measured total arc length of the spline.
+func (m BezierSplineLengthMap3D) TotalLength() float64 {
+	return m.total
+}
+
+// Interpolate returns the position at the fraction dist of the spline's
+// total arc length: 0.0 is the start of the first curve, 1.0 is the end of
+// the last curve, and 0.5 is the point halfway along the path.
+//
+// dist must be in the range [0.0,1.0] or this function will panic. If you
+// think this is a precision error, use mathgl.Clamp[f|d] before calling this
+// function.
+func (m BezierSplineLengthMap3D) Interpolate(dist float64) Vec3 {
+	if dist < 0.0 || dist > 1.0 {
+		panic("Input to BezierSplineLengthMap3D.Interpolate has dist not in range [0,1]. If you think this is a precision error, use mathgl.Clamp[f|d] before calling this function")
+	}
+
+	// Exact endpoints, so degenerate trailing or leading curves can't
+	// shift where the path is considered to start and end.
+	if dist == 0.0 {
+		return BezierCurve3D(0.0, m.cPoints[0])
+	}
+	if dist == 1.0 {
+		return BezierCurve3D(1.0, m.cPoints[len(m.cPoints)-1])
+	}
+
+	target := dist * m.total
+	i := sort.Search(len(m.cumLength), func(i int) bool { return m.cumLength[i] >= target })
+	if i == 0 {
+		return BezierCurve3D(m.u[0], m.cPoints[m.curve[0]])
+	}
+
+	lo, hi := m.cumLength[i-1], m.cumLength[i]
+	if hi <= lo {
+		// A zero-length stretch of the spline (e.g. a degenerate curve
+		// whose control points all coincide); there is no unique
+		// parameter for this length, so use the sample itself.
+		return BezierCurve3D(m.u[i], m.cPoints[m.curve[i]])
+	}
+
+	// hi > lo guarantees both samples lie on the same curve: consecutive
+	// samples on different curves never increase the cumulative length.
+	frac := (target - lo) / (hi - lo)
+	u := m.u[i-1] + frac*(m.u[i]-m.u[i-1])
+
+	return BezierCurve3D(u, m.cPoints[m.curve[i]])
 }
 
 // Reticulates ALL the Splines

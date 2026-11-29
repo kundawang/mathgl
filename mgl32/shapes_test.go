@@ -101,3 +101,139 @@ func Test_choose(t *testing.T) {
 		// })
 	}
 }
+
+func TestBezierSplineLengthMap3D_CollinearCubic(t *testing.T) {
+	// A cubic bezier with collinear control points 0, 0, 0, 10 traces the
+	// x axis from 0 to 10, but its parameter is not proportional to
+	// distance: B(t) = 10*t^3, so t=0.5 only reaches x=1.25.
+	cPoints := [][]Vec3{
+		{
+			{0, 0, 0},
+			{0, 0, 0},
+			{0, 0, 0},
+			{10, 0, 0},
+		},
+	}
+
+	if x := BezierCurve3D(0.5, cPoints[0]).X(); !FloatEqualThreshold(x, 1.25, 1e-4) {
+		t.Errorf("BezierCurve3D(0.5).X() = %f, expected 1.25", x)
+	}
+
+	m := NewBezierSplineLengthMap3D(100, cPoints)
+
+	if !FloatEqualThreshold(m.TotalLength(), 10.0, 1e-3) {
+		t.Errorf("TotalLength() = %f, expected 10.0", m.TotalLength())
+	}
+
+	// Halfway along the path must be halfway along the line, x=5.
+	p := m.Interpolate(0.5)
+	if !FloatEqualThreshold(p.X(), 5.0, 1e-2) {
+		t.Errorf("Interpolate(0.5).X() = %f, expected 5.0", p.X())
+	}
+	if !FloatEqualThreshold(p.Y(), 0.0, 1e-4) || !FloatEqualThreshold(p.Z(), 0.0, 1e-4) {
+		t.Errorf("Interpolate(0.5) = %v, expected y=z=0", p)
+	}
+
+	// The whole map should stay on the line and advance monotonically.
+	prev := float32(-1.0)
+	for i := 0; i <= 100; i++ {
+		p := m.Interpolate(float32(i) / 100.0)
+		if p.X() < prev {
+			t.Errorf("Interpolate(%f).X() = %f moved backwards from %f", float32(i)/100.0, p.X(), prev)
+		}
+		if !FloatEqualThreshold(p.Y(), 0.0, 1e-4) || !FloatEqualThreshold(p.Z(), 0.0, 1e-4) {
+			t.Fatalf("Interpolate(%f) = %v left the x axis", float32(i)/100.0, p)
+		}
+		prev = p.X()
+	}
+}
+
+func TestBezierSplineLengthMap3D_Endpoints(t *testing.T) {
+	cPoints := [][]Vec3{
+		{{1, 2, 3}, {4, 5, 6}},
+		{{4, 5, 6}, {7, 8, 9}, {-1, -2, -3}},
+	}
+	m := NewBezierSplineLengthMap3D(50, cPoints)
+
+	if got, want := m.Interpolate(0.0), (Vec3{1, 2, 3}); !got.ApproxEqual(want) {
+		t.Errorf("Interpolate(0.0) = %v, expected %v", got, want)
+	}
+	if got, want := m.Interpolate(1.0), (Vec3{-1, -2, -3}); !got.ApproxEqual(want) {
+		t.Errorf("Interpolate(1.0) = %v, expected %v", got, want)
+	}
+}
+
+func TestBezierSplineLengthMap3D_DifferentCurveLengths(t *testing.T) {
+	// Two curves of very different lengths: a short one from x=0 to x=1
+	// and a long one from x=1 to x=4. Half the total arc length (4) is
+	// x=2, which lies a third of the way into the second curve -- not at
+	// the boundary between the curves, where an equal-time split would
+	// put it.
+	cPoints := [][]Vec3{
+		{{0, 0, 0}, {1, 0, 0}},
+		{{1, 0, 0}, {4, 0, 0}},
+	}
+	m := NewBezierSplineLengthMap3D(100, cPoints)
+
+	if !FloatEqualThreshold(m.TotalLength(), 4.0, 1e-3) {
+		t.Errorf("TotalLength() = %f, expected 4.0", m.TotalLength())
+	}
+	if x := m.Interpolate(0.5).X(); !FloatEqualThreshold(x, 2.0, 1e-2) {
+		t.Errorf("Interpolate(0.5).X() = %f, expected 2.0", x)
+	}
+	// A quarter of the length is the end of the short curve.
+	if x := m.Interpolate(0.25).X(); !FloatEqualThreshold(x, 1.0, 1e-2) {
+		t.Errorf("Interpolate(0.25).X() = %f, expected 1.0", x)
+	}
+}
+
+func TestBezierSplineLengthMap3D_ZeroLengthCurve(t *testing.T) {
+	// A degenerate curve whose control points all coincide contributes no
+	// length and must not disturb the mapping or cause NaNs.
+	cPoints := [][]Vec3{
+		{{0, 0, 0}, {1, 0, 0}},
+		{{5, 5, 5}, {5, 5, 5}, {5, 5, 5}},
+		{{1, 0, 0}, {3, 0, 0}},
+	}
+	m := NewBezierSplineLengthMap3D(100, cPoints)
+
+	if !FloatEqualThreshold(m.TotalLength(), 3.0, 1e-3) {
+		t.Errorf("TotalLength() = %f, expected 3.0", m.TotalLength())
+	}
+	for i := 0; i <= 100; i++ {
+		d := float32(i) / 100.0
+		p := m.Interpolate(d)
+		if p.X() != p.X() { // NaN check
+			t.Fatalf("Interpolate(%f) = %v is NaN", d, p)
+		}
+	}
+	if x := m.Interpolate(0.5).X(); !FloatEqualThreshold(x, 1.5, 1e-2) {
+		t.Errorf("Interpolate(0.5).X() = %f, expected 1.5", x)
+	}
+}
+
+func TestBezierSplineLengthMap3D_Panics(t *testing.T) {
+	good := [][]Vec3{{{0, 0, 0}, {1, 0, 0}}}
+
+	mustPanic := func(name string, f func()) {
+		defer func() {
+			if recover() == nil {
+				t.Errorf("%s: expected a panic, got none", name)
+			}
+		}()
+		f()
+	}
+
+	mustPanic("no curves", func() { NewBezierSplineLengthMap3D(10, nil) })
+	mustPanic("curve without control points", func() {
+		NewBezierSplineLengthMap3D(10, [][]Vec3{{{0, 0, 0}, {1, 0, 0}}, {}})
+	})
+	mustPanic("too few samples", func() { NewBezierSplineLengthMap3D(1, good) })
+	mustPanic("zero total length", func() {
+		NewBezierSplineLengthMap3D(10, [][]Vec3{{{2, 2, 2}, {2, 2, 2}}})
+	})
+
+	m := NewBezierSplineLengthMap3D(10, good)
+	mustPanic("dist below 0", func() { m.Interpolate(-0.1) })
+	mustPanic("dist above 1", func() { m.Interpolate(1.1) })
+}
